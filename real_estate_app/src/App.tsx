@@ -1,20 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { apiService } from "./api";
 import type { GenerateReportResponse, ManualInputData } from "./api";
-import {
-  withAuthenticator,
-  View,
-  useTheme,
-  Heading,
-  Text,
-} from "@aws-amplify/ui-react";
-import { Amplify } from "aws-amplify";
-import { fetchAuthSession, signOut } from "aws-amplify/auth";
-import awsExports from "./aws-exports";
-import "@aws-amplify/ui-react/styles.css";
-import "./authenticator.css";
-
-Amplify.configure(awsExports);
 
 interface UploadedFile {
   name: string;
@@ -39,7 +25,6 @@ function App() {
   const [chatgptPrompt, setChatgptPrompt] = useState<string | null>(null);
   const [isGeneratingPrompt, setIsGeneratingPrompt] = useState(false);
   const [showPromptSection, setShowPromptSection] = useState(false);
-  const [token, setToken] = useState<string | null>(null);
   const [manualInputData, setManualInputData] = useState({
     address: "",
     status: "Active",
@@ -62,25 +47,6 @@ function App() {
     exterior: "",
     publicRemarks: "",
   });
-  useEffect(() => {
-    const getToken = async () => {
-      try {
-        const session = await fetchAuthSession();
-        if (session.tokens) {
-          return session.tokens.accessToken?.toString();
-        } else {
-          console.log("No tokens available");
-        }
-      } catch (error) {
-        console.error("Error getting tokens:", error);
-      }
-    };
-    getToken().then((tempToken) => {
-      if (tempToken) {
-        setToken(tempToken);
-      }
-    });
-  }, []);
   const handleMlsReportUpload = async (
     event: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -96,7 +62,7 @@ function App() {
     setError(null);
 
     try {
-      const response = await apiService.uploadInputPdf(file, token!);
+      const response = await apiService.uploadInputPdf(file);
 
       if (response.success) {
         setMlsReport({
@@ -135,7 +101,7 @@ function App() {
     setError(null);
 
     try {
-      const response = await apiService.uploadComparisonPdfs(pdfFiles, token!);
+      const response = await apiService.uploadComparisonPdfs(pdfFiles);
 
       if (
         response.success &&
@@ -239,15 +205,13 @@ function App() {
       if (hasInputMLS) {
         response = await apiService.generateChatgptPrompt(
           mlsReport!.file_id!,
-          comparisonFileIds,
-          token!
+          comparisonFileIds
         );
       } else {
         // Generate prompt with manual input data
         response = await apiService.generateChatgptPromptManual(
           manualInputData as ManualInputData,
-          comparisonFileIds,
-          token!
+          comparisonFileIds
         );
       }
 
@@ -307,15 +271,13 @@ function App() {
       if (hasInputMLS) {
         response = await apiService.generateReport(
           mlsReport!.file_id!,
-          comparisonFileIds,
-          token!
+          comparisonFileIds
         );
       } else {
         // Generate report with manual input data
         response = await apiService.generateReportWithManualInput(
           manualInputData as ManualInputData,
-          comparisonFileIds,
-          token!
+          comparisonFileIds
         );
       }
 
@@ -346,10 +308,7 @@ function App() {
     if (!reportData?.report_id) return;
 
     try {
-      const blob = await apiService.downloadReport(
-        reportData.report_id,
-        token!
-      );
+      const blob = await apiService.downloadReport(reportData.report_id);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -468,17 +427,8 @@ function App() {
     setSuccess("Manual input data saved successfully!");
   };
 
-  const handleSignOut = async () => {
-    try {
-      await signOut();
-      setSuccess("Signed out successfully!");
-    } catch (error) {
-      setError("Error signing out. Please try again.");
-    }
-  };
-
   return (
-    <div className="min-h-screen flex flex-col bg-gradient-to-br from-blue-500 to-purple-600">
+    <div className="min-h-screen flex flex-col bg-gradient-to-br from-teal-500 to-teal-700">
       <header className="bg-white/95 backdrop-blur-md py-8 text-center shadow-lg w-full relative">
         <div className="max-w-7xl mx-auto px-4">
           <h1 className="text-4xl font-bold text-gray-800 mb-2">
@@ -488,12 +438,6 @@ function App() {
             Professional MLS Report Comparison Tool for Realtors
           </p>
         </div>
-        <button
-          onClick={handleSignOut}
-          className="absolute top-4 right-4 inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg transition-all duration-300 bg-gradient-to-r from-red-500 to-red-600 text-white hover:shadow-lg hover:-translate-y-0.5"
-        >
-          🚪 Sign Out
-        </button>
       </header>
 
       <main className="flex-1 p-8 w-full">
@@ -1379,7 +1323,7 @@ function App() {
             {/* PDF Viewer */}
             <div className="flex-1 p-4">
               <iframe
-                src={apiService.getReportViewUrl(reportData.report_id, token!)}
+                src={apiService.getReportViewUrl(reportData.report_id)}
                 className="w-full h-full border-0 rounded-lg"
                 title="Property Analysis Report"
               />
@@ -1412,29 +1356,4 @@ function App() {
   );
 }
 
-export default withAuthenticator(App, {
-  components: {
-    Header() {
-      const { tokens } = useTheme();
-      return (
-        <View
-          textAlign="center"
-          padding={tokens.space.large}
-          backgroundColor="transparent"
-        >
-          <div style={{ fontSize: "2.5rem", marginBottom: "0.5rem" }}>🏠</div>
-          <Heading
-            level={3}
-            color="white"
-            style={{ fontWeight: "bold", marginBottom: "0.5rem" }}
-          >
-            Real Estate Property Analysis
-          </Heading>
-          <Text color="white" style={{ opacity: 0.9 }}>
-            Professional MLS Report Comparison Tool
-          </Text>
-        </View>
-      );
-    },
-  },
-});
+export default App;

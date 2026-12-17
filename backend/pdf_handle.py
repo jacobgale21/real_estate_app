@@ -14,8 +14,9 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.lib import colors
 from reportlab.lib.units import inch
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Depends
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uuid
 import shutil
@@ -23,7 +24,6 @@ from typing import List, Dict, Any
 import json
 import uvicorn
 from fastapi.middleware.cors import CORSMiddleware
-from middleware import verify_token, verify_token_query
 from llm_api import generate_chatgpt_prompt_mini, generate_chatgpt_prompt_features, get_feature_list
 
 def extract_property_type(file_path):
@@ -664,13 +664,8 @@ class ManualInputData(BaseModel):
     publicRemarks: str
 
 # API Endpoints
-@app.get("/")
-async def root():
-    """Root endpoint for testing"""
-    return {"message": "Real Estate PDF Analysis API is running!"}
-
 @app.post("/upload-input-pdf")
-async def upload_input_pdf(file: UploadFile = File(...), token: str = Depends(verify_token)):
+async def upload_input_pdf(file: UploadFile = File(...)):
     """Upload the main MLS report PDF"""
     try:
 
@@ -707,7 +702,7 @@ async def upload_input_pdf(file: UploadFile = File(...), token: str = Depends(ve
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
 
 @app.post("/upload-comparison-pdf")
-async def upload_comparison_pdf(files: List[UploadFile] = File(...), token: str = Depends(verify_token)):
+async def upload_comparison_pdf(files: List[UploadFile] = File(...)):
     """Upload comparison property PDFs"""
     try:
         uploaded_file_info = []
@@ -782,7 +777,7 @@ async def upload_comparison_pdf(files: List[UploadFile] = File(...), token: str 
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
 @app.get("/generate-report-chatgpt")
 async def generate_report_chatgpt(input_file: str = Query(..., description="Input file ID"), 
-                            comparison_files: str = Query(..., description="Comma-separated comparison file IDs"), token: str = Depends(verify_token)):
+                            comparison_files: str = Query(..., description="Comma-separated comparison file IDs")):
     """Generate property comparison report"""
     try:
         # Validate input file exists
@@ -809,7 +804,7 @@ async def generate_report_chatgpt(input_file: str = Query(..., description="Inpu
 
 @app.get("/generate-report")
 async def generate_report(input_file: str = Query(..., description="Input file ID"), 
-                            comparison_files: str = Query(..., description="Comma-separated comparison file IDs"), token: str = Depends(verify_token)):
+                            comparison_files: str = Query(..., description="Comma-separated comparison file IDs")):
     """Generate property comparison report"""
     try:
         # Validate input file exists
@@ -1065,7 +1060,7 @@ async def generate_report(input_file: str = Query(..., description="Input file I
         raise HTTPException(status_code=500, detail=f"Report generation failed: {str(e)}")
 
 @app.post("/generate-chatgpt-prompt-manual")
-async def generate_chatgpt_prompt_manual(manual_data: ManualInputData, comparison_files: str = Query(..., description="Comma-separated comparison file IDs"), token: str = Depends(verify_token)):
+async def generate_chatgpt_prompt_manual(manual_data: ManualInputData, comparison_files: str = Query(..., description="Comma-separated comparison file IDs")):
     try:
         # Parse comparison file IDs
         comparison_file_ids = [fid.strip() for fid in comparison_files.split(",")]
@@ -1083,7 +1078,7 @@ async def generate_chatgpt_prompt_manual(manual_data: ManualInputData, compariso
 
 # HANDLE MANUAL INPUT
 @app.post("/generate-report-manual")
-async def generate_report_manual(manual_data: ManualInputData, comparison_files: str = Query(..., description="Comma-separated comparison file IDs"), token: str = Depends(verify_token)):
+async def generate_report_manual(manual_data: ManualInputData, comparison_files: str = Query(..., description="Comma-separated comparison file IDs")):
     """Generate property comparison report with manual input data"""
     try:
         # Parse comparison file IDs
@@ -1327,7 +1322,7 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
         raise HTTPException(status_code=500, detail=f"Report generation failed: {str(e)}")
 
 @app.get("/download-report/{report_id}")
-async def download_report(report_id: str, token: str = Depends(verify_token)):
+async def download_report(report_id: str):
     """Download the generated PDF report"""
     try:
         report_path = os.path.join("reports", f"{report_id}.pdf")
@@ -1345,7 +1340,7 @@ async def download_report(report_id: str, token: str = Depends(verify_token)):
         raise HTTPException(status_code=500, detail=f"Download failed: {str(e)}")
 
 @app.get("/view-report/{report_id}")
-async def view_report(report_id: str, token: str = Depends(verify_token_query)):
+async def view_report(report_id: str):
     """View the generated PDF report in browser"""
     try:
         report_path = os.path.join("reports", f"{report_id}.pdf")
@@ -1362,14 +1357,14 @@ async def view_report(report_id: str, token: str = Depends(verify_token_query)):
         raise HTTPException(status_code=500, detail=f"View failed: {str(e)}")
 
 @app.get("/files")
-async def list_uploaded_files(token: str = Depends(verify_token)):
+async def list_uploaded_files():
     """List all uploaded files (for debugging)"""
     return {
         "uploaded_files": uploaded_files
     }
 
 @app.delete("/files/{file_id}")
-async def delete_file(file_id: str, token: str = Depends(verify_token)):
+async def delete_file(file_id: str):
     """Delete an uploaded file"""
     try:
         if file_id not in uploaded_files:
@@ -1387,6 +1382,14 @@ async def delete_file(file_id: str, token: str = Depends(verify_token)):
         
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
+
+frontend_dist = Path(__file__).resolve().parent.parent / "real_estate_app" / "dist"
+if frontend_dist.is_dir():
+    app.mount(
+        "/",
+        StaticFiles(directory=str(frontend_dist), html=True),
+        name="frontend",
+    )
 
 def cleanup_on_shutdown():
     """Clean up temporary directory on server shutdown"""
