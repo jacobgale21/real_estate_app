@@ -28,7 +28,7 @@ from typing import List, Dict, Any
 import json
 import uvicorn
 from fastapi.middleware.cors import CORSMiddleware
-from llm_api import generate_chatgpt_prompt_mini, generate_chatgpt_prompt_features, get_feature_list
+from llm_api import generate_chatgpt_prompt_mini, generate_chatgpt_prompt_features, get_feature_list, generate_gemini_appraisal
 
 def extract_property_type(file_path):
     with open(file_path, 'rb') as file:
@@ -359,6 +359,16 @@ def generate_chatgpt_prompt(property_info, price_info, features_info):
 
 def _xml_text(value):
     return html.escape(str(value), quote=False)
+
+
+def _append_narrative(story, text, style):
+    """Draw each blank-line-separated paragraph without joining them."""
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", str(text)) if part.strip()]
+    if not paragraphs and str(text).strip():
+        paragraphs = [str(text).strip()]
+    for paragraph in paragraphs:
+        story.append(Paragraph(_xml_text(paragraph).replace("\n", "<br/>"), style))
+        story.append(Spacer(1, 8))
 
 
 def _header_markup(value):
@@ -1023,7 +1033,10 @@ async def generate_report(input_file: str = Query(..., description="Input file I
         
         # Generate appraisal report
         input_sq_ft = all_property_info['Living Sq Ft'].iloc[0]
-        appraisal_report = generate_appraisal_report(all_price_info, input_sq_ft, is_rental)
+        introduction, appraisal = generate_gemini_appraisal(
+            all_property_info, all_price_info, all_features_info
+        )
+        appraisal_report = [introduction, appraisal]
 
         # Create DataFrames
         combined_df = all_property_info
@@ -1074,11 +1087,23 @@ async def generate_report(input_file: str = Query(..., description="Input file I
             spaceAfter=12,
             spaceBefore=12
         )
+        narrative_style = ParagraphStyle(
+            name='Narrative',
+            parent=styles['BodyText'],
+            fontName='Times-Roman',
+            fontSize=14,
+            leading=20,
+        )
         
         # Build PDF story
         story = [
             Paragraph("Property Comparison Analysis", title_style),
-            Spacer(1, 20),
+            Spacer(1, 8),
+            Paragraph("Introduction", heading_style),
+        ]
+        _append_narrative(story, introduction, narrative_style)
+        story.extend([
+            Spacer(1, 12),
             Paragraph("Property Features Comparison", heading_style),
             Paragraph("The highlighted row is the subject property.", styles['Italic']),
             Spacer(1, 8),
@@ -1088,7 +1113,7 @@ async def generate_report(input_file: str = Query(..., description="Input file I
             price_table,
             PageBreak(),
             Paragraph("List Price vs Sold Price", heading_style),
-        ]
+        ])
         
         # Add graphs
         try:
@@ -1102,30 +1127,19 @@ async def generate_report(input_file: str = Query(..., description="Input file I
             
             if os.path.exists(sqft_chart_path):
                 story.append(PageBreak())
-                story.append(Paragraph("List $/Sq Ft vs Sold $/Sq Ft", heading_style))
+                story.append(Paragraph("List Price/Sq Ft vs Sold Price/Sq Ft", heading_style))
                 sqft_chart = Image(sqft_chart_path, width=doc.width, height=4.9*inch)
                 story.append(sqft_chart)
         except Exception as e:
             print(f"Error adding graphs to PDF: {e}")
         
         # Add appraisal report
-        story.append(PageBreak())
-        story.append(Paragraph("Appraisal Report", heading_style))
-        story.append(Paragraph("From a comparative market analysis viewpoint:", styles['Heading2']))
-        story.append(Spacer(1, 10))
-        
-        bullet_style = ParagraphStyle(
-            name='Bullet',
-            parent=styles['BodyText'],
-            fontName='Times-Roman',
-            fontSize=12,
-            leading=16,
-            spaceAfter=0,
-        )
-        for item in appraisal_report or []:
-            story.append(Paragraph(f"• {_xml_text(item)}", bullet_style))
-            story.append(Spacer(1, 6))
-        
+        appraisal = appraisal_report[1] if appraisal_report and len(appraisal_report) > 1 else ""
+        if appraisal:
+            story.append(PageBreak())
+            story.append(Paragraph("Appraisal Report", heading_style))
+            _append_narrative(story, appraisal, narrative_style)
+
         # Build the PDF
         doc.build(story)
         

@@ -2,8 +2,10 @@ import openai
 import os
 import dotenv
 import pandas as pd
+from google import genai
 dotenv.load_dotenv()
 
+SECTION_DELIMITER = "---APPRAISAL---"
 # Call chatgpt through an api
 def generate_chatgpt_prompt_mini(property_info, price_info, feature_info):
     prompt = f"""
@@ -100,3 +102,57 @@ def get_chatgpt_response(property_info, price_info, feature_info):
     chat_response = call_chatgpt_mini(mini_prompt)
     # Call chatgpt
     return chat_response
+
+
+
+def build_gemini_appraisal_prompt(property_info, price_info, features_info):
+    subject = property_info["Address"].iloc[0]
+    prompt = f"""You are a real estate analyst writing two short sections for a comparative market report.
+
+The subject property is the FIRST property listed below: {subject}.
+Every later property is a comparable.
+
+Write exactly two sections, separated by a line that contains only {SECTION_DELIMITER}.
+Do not use that marker anywhere else. Do not add any text before the introduction or after the appraisal.
+
+Section 1, introduction:
+One brief paragraph. Introduce the subject property and the similarities among the comparables that make them a fair comparison. Do not estimate a price in this section.
+
+Section 2, appraisal:
+Focus on the subject property's price. Use only comparables that have a sold price. Base the estimate mainly on sold price per square foot, then adjust for living area and meaningful feature differences.
+Give one target price and a range of exactly $50,000 below that target through $50,000 above it.
+Justify the target with the comparable sold prices, price per square foot, and the feature differences that moved the number up or down.
+If a comparable has no sold price, you may mention it as context, but do not use it in the dollar estimate.
+
+Property data:
+"""
+    for idx, row in property_info.iterrows():
+        role = "SUBJECT" if idx == 0 else "COMPARABLE"
+        prompt += f"\n{role} property {idx + 1}:\n"
+        for key, value in row.items():
+            prompt += f"{key}: {value} | "
+        for key, value in price_info.iloc[idx].items():
+            if key != "Address":
+                prompt += f"{key}: {value} | "
+        for key, value in features_info.iloc[idx].items():
+            if key != "Address":
+                prompt += f"{key}: {value} | "
+        prompt += "\n"
+    return prompt
+
+def generate_gemini_appraisal(property_info, price_info, features_info):
+    try:
+        client = genai.Client(api_key=os.getenv("gemini_api_key"))
+        input = build_gemini_appraisal_prompt(property_info, price_info, features_info)
+        interaction = client.interactions.create(
+            model="gemini-4-hydrogen",
+            input=input,
+        )
+        reply = (interaction.output_text or "").strip()
+        if SECTION_DELIMITER not in reply:
+            return "", reply
+        introduction, appraisal = reply.split(SECTION_DELIMITER, 1)
+        return introduction.strip(), appraisal.strip()
+    except Exception as e:
+        print("Error: ", e)
+        return "", ""
