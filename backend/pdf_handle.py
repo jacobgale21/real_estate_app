@@ -1,4 +1,6 @@
 
+import html
+import math
 import pandas as pd
 import PyPDF2
 import os
@@ -6,12 +8,14 @@ import re
 import tempfile
 from pathlib import Path
 # Write DataFrames to PDF in minimal lines
-from reportlab.lib.pagesizes import letter
+from reportlab.lib.pagesizes import letter, landscape
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, ListFlowable, ListItem
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
 from reportlab.platypus import Image, PageBreak
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.units import inch
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from fastapi import FastAPI, File, UploadFile, HTTPException, Query
@@ -353,16 +357,251 @@ def generate_chatgpt_prompt(property_info, price_info, features_info):
 
 
 
+def _xml_text(value):
+    return html.escape(str(value), quote=False)
+
+
+def _header_markup(value):
+    """Break headers on spaces so words stay intact."""
+    return _xml_text(value).replace(" ", "<br/>")
+
+
+def _longest_token_width(value, font_name, font_size):
+    tokens = re.findall(r"\S+", str(value)) or [""]
+    return max(stringWidth(token, font_name, font_size) for token in tokens)
+
+
+def _column_widths(headers, body_rows, available_width, font_size):
+    """Size each column to its longest whole word, then use leftover page width.
+
+    Returns None when the longest words cannot fit at this font size.
+    """
+    pad = 14
+    body_font = "Helvetica"
+    header_font = "Helvetica-Bold"
+    preferred = []
+    minimums = []
+    for index, header in enumerate(headers):
+        values = [header] + [row[index] for row in body_rows]
+        longest = max(
+            max(_longest_token_width(value, body_font, font_size),
+                _longest_token_width(value, header_font, font_size))
+            for value in values
+        )
+        minimum = longest + pad
+        header_width = stringWidth(str(header), header_font, font_size) + pad
+        if str(header).strip().lower() == "address":
+            preferred.append(max(minimum, 2.15 * inch))
+        else:
+            preferred.append(max(minimum, min(header_width, 1.2 * inch)))
+        minimums.append(minimum)
+
+    if sum(minimums) > available_width:
+        return None
+
+    if sum(preferred) <= available_width:
+        leftover = available_width - sum(preferred)
+        address_index = next(
+            (i for i, header in enumerate(headers) if str(header).strip().lower() == "address"),
+            0,
+        )
+        preferred[address_index] += leftover * 0.55
+        others = [i for i in range(len(preferred)) if i != address_index]
+        share = (leftover * 0.45) / max(len(others), 1)
+        for index in others:
+            preferred[index] += share
+        return preferred
+
+    extra = available_width - sum(minimums)
+    flex = [max(0.0, preferred[i] - minimums[i]) for i in range(len(preferred))]
+    flex_total = sum(flex) or 1.0
+    return [minimums[i] + extra * (flex[i] / flex_total) for i in range(len(flex))]
+
+
+def _comparison_table(frame, headers, body_rows):
+    """Build a comparison table that wraps on word boundaries."""
+    teal = colors.HexColor("#0f766e")
+    subject = colors.HexColor("#ccfbf1")
+    alt_row = colors.HexColor("#f8fafc")
+    grid = colors.HexColor("#cbd5e1")
+    ink = colors.HexColor("#134e4a")
+
+    widths = None
+    font_size = 8
+    for font_size in (9, 8, 7):
+        widths = _column_widths(headers, body_rows, frame.width, font_size)
+        if widths is not None:
+            break
+    if widths is None:
+        font_size = 7
+        widths = _column_widths(headers, body_rows, frame.width * 2, font_size)
+        scale = frame.width / sum(widths)
+        widths = [width * scale for width in widths]
+
+    header_style = ParagraphStyle(
+        "ComparisonHeader",
+        fontName="Helvetica-Bold",
+        fontSize=font_size,
+        leading=font_size + 2,
+        alignment=TA_CENTER,
+        textColor=colors.white,
+        splitLongWords=0,
+    )
+    value_style = ParagraphStyle(
+        "ComparisonValue",
+        fontName="Helvetica",
+        fontSize=font_size,
+        leading=font_size + 3,
+        alignment=TA_CENTER,
+        textColor=ink,
+        splitLongWords=0,
+    )
+    address_style = ParagraphStyle(
+        "ComparisonAddress",
+        parent=value_style,
+        alignment=TA_LEFT,
+        fontName="Helvetica-Bold",
+    )
+
+    address_index = next(
+        (i for i, header in enumerate(headers) if str(header).strip().lower() == "address"),
+        0,
+    )
+    data = [[Paragraph(_header_markup(header), header_style) for header in headers]]
+    for row in body_rows:
+        wrapped = []
+        for index, cell in enumerate(row):
+            style = address_style if index == address_index else value_style
+            wrapped.append(Paragraph(_xml_text(cell), style))
+        data.append(wrapped)
+
+    table = Table(data, colWidths=widths, repeatRows=1)
+    style_commands = [
+        ("BACKGROUND", (0, 0), (-1, 0), teal),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("BACKGROUND", (0, 1), (-1, 1), subject),
+        ("TEXTCOLOR", (0, 1), (-1, -1), ink),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("GRID", (0, 0), (-1, -1), 0.4, grid),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("ALIGN", (address_index, 1), (address_index, -1), "LEFT"),
+    ]
+    if len(body_rows) > 1:
+        style_commands.append(
+            ("ROWBACKGROUNDS", (0, 2), (-1, -1), [colors.white, alt_row])
+        )
+    table.setStyle(TableStyle(style_commands))
+    return table
+
+
+def _chart_label(address):
+    parts = str(address).split()
+    if len(parts) <= 2:
+        return str(address)
+    return " ".join(parts[:2]) + "\n" + " ".join(parts[2:])
+
+
+def _dollar_axis(value, _position):
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    return f"${value:,.0f}"
+
+
+def _save_bar_chart(path, labels, series, ylabel, title):
+    """Draw a comparison chart with large type and intact address labels."""
+    fig, ax = plt.subplots(figsize=(12.5, 6.8), dpi=160)
+    fig.patch.set_facecolor("white")
+    count = len(labels)
+    width = 0.36 if len(series) > 1 else 0.55
+    positions = list(range(count))
+    peak = 0
+    for index, (name, values, color) in enumerate(series):
+        offset = (index - (len(series) - 1) / 2) * width
+        bars = ax.bar(
+            [position + offset for position in positions],
+            values,
+            width * 0.92,
+            label=name,
+            color=color,
+            zorder=3,
+        )
+        if bars:
+            bars[0].set_edgecolor("#134e4a")
+            bars[0].set_linewidth(2)
+        for bar in bars:
+            height = bar.get_height()
+            if height is None or height != height:
+                continue
+            peak = max(peak, height)
+            ax.annotate(
+                f"${height:,.0f}",
+                xy=(bar.get_x() + bar.get_width() / 2, height),
+                xytext=(0, 5),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=12,
+                color="#134e4a",
+            )
+
+    ax.set_title(title, fontsize=20, fontweight="bold", pad=16, color="#134e4a")
+    ax.set_ylabel(ylabel, fontsize=15, color="#134e4a")
+    ax.set_xticks(positions)
+    rotation = 0 if count <= 4 else 18
+    alignment = "center" if rotation == 0 else "right"
+    ax.set_xticklabels(
+        [_chart_label(label) for label in labels],
+        fontsize=13,
+        rotation=rotation,
+        ha=alignment,
+    )
+    ax.tick_params(axis="y", labelsize=13)
+    ax.yaxis.set_major_formatter(FuncFormatter(_dollar_axis))
+    if peak:
+        ax.set_ylim(0, peak * 1.2)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#94a3b8")
+    ax.spines["bottom"].set_color("#94a3b8")
+    ax.grid(axis="y", linestyle="--", linewidth=0.6, color="#cbd5e1", zorder=0)
+    ax.legend(fontsize=13, frameon=False, loc="upper right")
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.text(
+        0.5,
+        0.01,
+        "Outlined bar is the subject property",
+        ha="center",
+        fontsize=12,
+        color="#0f766e",
+    )
+    fig.savefig(path, dpi=200, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def _to_number(series):
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+    cleaned = (
+        series.astype(str)
+        .str.replace("$", "", regex=False)
+        .str.replace(",", "", regex=False)
+        .replace({"None": None, "nan": None, "": None})
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
 def generate_graphs(combined_df_price, is_rental):
     # Clean data by removing None values and converting to numeric
     if is_rental:
         try:
             df_clean = combined_df_price.copy()
             # Convert price columns to numeric, removing $ and commas
-            for col in ['List Price']:
-                df_clean[col] = pd.to_numeric(df_clean[col].str.replace('$', '').str.replace(',', ''), errors='coerce')
-            for col in ['List $/Sq Ft (Living)']:
-                df_clean[col] = pd.to_numeric(df_clean[col], errors='coerce')
+            df_clean['List Price'] = _to_number(df_clean['List Price'])
+            df_clean['List $/Sq Ft (Living)'] = _to_number(df_clean['List $/Sq Ft (Living)'])
             
             # Remove rows where both values are None/NaN
             df_clean = df_clean.dropna(subset=['List Price'])
@@ -370,42 +609,24 @@ def generate_graphs(combined_df_price, is_rental):
             valid_data = df_clean.dropna(subset=['List Price'])
 
             if not valid_data.empty:
-                addresses = valid_data['Address'].tolist()
-                list_prices = valid_data['List Price'].tolist()
+                _save_bar_chart(
+                    os.path.join(temp_dir, 'list_price_vs_sold_price.png'),
+                    valid_data['Address'].tolist(),
+                    [('List Price', valid_data['List Price'].tolist(), '#0f766e')],
+                    'Price ($/Month)',
+                    'Rental Price Comparison',
+                )
                 
-                x = range(len(addresses))
-                width = 0.35
-            
-                plt.bar([i - width/2 for i in x], list_prices, width, label='List Price', color='skyblue', alpha=0.8)
-                plt.xlabel('Properties')
-                plt.ylabel('Price ($/Month)')
-                plt.title('Rental Price Comparison')
-                plt.xticks(x, [addr.split()[0] + ' ' + addr.split()[1] if len(addr.split()) > 1 else addr for addr in addresses], rotation=45, ha='right')
-                plt.legend()
-                plt.tight_layout()
-                plt.savefig(os.path.join(temp_dir, 'list_price_vs_sold_price.png'), dpi=300, bbox_inches='tight')
-                
-
-            # List $/Sq Ft vs Sold $/Sq Ft Bar Chart
-            plt.figure(figsize=(12, 8))
 
             valid_sqft_data = df_clean.dropna(subset=['List $/Sq Ft (Living)'])
             if not valid_sqft_data.empty:
-                addresses_sqft = valid_sqft_data['Address'].tolist()
-                list_sqft = valid_sqft_data['List $/Sq Ft (Living)'].tolist()
-                
-                x_sqft = range(len(addresses_sqft))
-                width = 0.35
-                
-                plt.bar([i - width/2 for i in x_sqft], list_sqft, width, label='List $/Sq Ft', color='lightgreen', alpha=0.8)
-                
-                plt.xlabel('Properties')
-                plt.ylabel('Price per Sq Ft ($)')
-                plt.title('List \$/ Sq Ft Comparison')
-                plt.xticks(x_sqft, [addr.split()[0] + ' ' + addr.split()[1] if len(addr.split()) > 1 else addr for addr in addresses_sqft], rotation=45, ha='right')
-                plt.legend()
-                plt.tight_layout()
-                plt.savefig(os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png'), dpi=300, bbox_inches='tight')
+                _save_bar_chart(
+                    os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png'),
+                    valid_sqft_data['Address'].tolist(),
+                    [('List $/Sq Ft', valid_sqft_data['List $/Sq Ft (Living)'].tolist(), '#14b8a6')],
+                    'Price per Square Foot',
+                    'List Price per Square Foot',
+                )
         except Exception as e:
             print(f"Error generating rental graphs: {e}")
             return None
@@ -414,11 +635,8 @@ def generate_graphs(combined_df_price, is_rental):
             df_clean = combined_df_price.copy()
 
             # Convert price columns to numeric, removing $ and commas
-            for col in ['List Price', 'Sold Price']:
-                df_clean[col] = pd.to_numeric(df_clean[col].str.replace('$', '').str.replace(',', ''), errors='coerce')
-
-            for col in ['List $/Sq Ft (Living)', 'Sold $/Sq Ft (Living)']:
-                df_clean[col] = pd.to_numeric(df_clean[col].str.replace('$', '').str.replace(',', ''), errors='coerce')
+            for column in ['List Price', 'Sold Price', 'List $/Sq Ft (Living)', 'Sold $/Sq Ft (Living)']:
+                df_clean[column] = _to_number(df_clean[column])
 
             # Remove rows where both values are None/NaN
             df_clean = df_clean.dropna(subset=['List Price', 'Sold Price'], how='all')
@@ -428,47 +646,31 @@ def generate_graphs(combined_df_price, is_rental):
             valid_data = df_clean
 
             if not valid_data.empty:
-                addresses = valid_data['Address'].tolist()
-                list_prices = valid_data['List Price'].tolist()
-                sold_prices = valid_data['Sold Price'].tolist()
-                
-                x = range(len(addresses))
-                width = 0.35
-            
-                plt.bar([i - width/2 for i in x], list_prices, width, label='List Price', color='skyblue', alpha=0.8)
-                plt.bar([i + width/2 for i in x], sold_prices, width, label='Sold Price', color='lightcoral', alpha=0.8)         
-                plt.xlabel('Properties')
-                plt.ylabel('Price ($ MM)')
-                plt.title('List Price vs Sold Price Comparison')
-                plt.xticks(x, [addr.split()[0] + ' ' + addr.split()[1] if len(addr.split()) > 1 else addr for addr in addresses], rotation=45, ha='right')
-                plt.legend()
-                plt.tight_layout()
-                plt.savefig(os.path.join(temp_dir, 'list_price_vs_sold_price.png'), dpi=300, bbox_inches='tight')
+                _save_bar_chart(
+                    os.path.join(temp_dir, 'list_price_vs_sold_price.png'),
+                    valid_data['Address'].tolist(),
+                    [
+                        ('List Price', valid_data['List Price'].tolist(), '#0f766e'),
+                        ('Sold Price', valid_data['Sold Price'].tolist(), '#f59e0b'),
+                    ],
+                    'Price ($)',
+                    '',
+                )
                 
 
-            # List $/Sq Ft vs Sold $/Sq Ft Bar Chart
-            plt.figure(figsize=(12, 8))
-
-            # Filter for properties with both list and sold price per sq ft
             valid_sqft_data = df_clean.dropna(subset=['List $/Sq Ft (Living)', 'Sold $/Sq Ft (Living)'], how='all')
 
             if not valid_sqft_data.empty:
-                addresses_sqft = valid_sqft_data['Address'].tolist()
-                list_sqft = valid_sqft_data['List $/Sq Ft (Living)'].tolist()
-                sold_sqft = valid_sqft_data['Sold $/Sq Ft (Living)'].tolist()
-                
-                x_sqft = range(len(addresses_sqft))
-                width = 0.35
-                
-                plt.bar([i - width/2 for i in x_sqft], list_sqft, width, label='List $/Sq Ft', color='lightgreen', alpha=0.8)
-                plt.bar([i + width/2 for i in x_sqft], sold_sqft, width, label='Sold $/Sq Ft', color='orange', alpha=0.8)
-                plt.xlabel('Properties')
-                plt.ylabel('Price per Sq Ft ($)')
-                plt.title('List \$/ Sq Ft vs Sold \$/ Sq Ft Comparison')
-                plt.xticks(x_sqft, [addr.split()[0] + ' ' + addr.split()[1] if len(addr.split()) > 1 else addr for addr in addresses_sqft], rotation=45, ha='right')
-                plt.legend()
-                plt.tight_layout()
-                plt.savefig(os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png'), dpi=300, bbox_inches='tight')
+                _save_bar_chart(
+                    os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png'),
+                    valid_sqft_data['Address'].tolist(),
+                    [
+                        ('List $/Sq Ft', valid_sqft_data['List $/Sq Ft (Living)'].tolist(), '#0f766e'),
+                        ('Sold $/Sq Ft', valid_sqft_data['Sold $/Sq Ft (Living)'].tolist(), '#fb923c'),
+                    ],
+                    'Price per Square Foot',
+                    '',
+                )
         except Exception as e:
             print(f"Error generating graphs: {e}")
             return None
@@ -835,26 +1037,15 @@ async def generate_report(input_file: str = Query(..., description="Input file I
         styles = getSampleStyleSheet()
         # Generate PDF report in temporary directory
         temp_pdf_path = os.path.join(temp_dir, "property_comparison.pdf")
-        doc = SimpleDocTemplate(temp_pdf_path, pagesize=letter, topMargin=30, bottomMargin=30, leftMargin=30, rightMargin=30)
+        doc = SimpleDocTemplate(
+            temp_pdf_path,
+            pagesize=landscape(letter),
+            topMargin=36,
+            bottomMargin=36,
+            leftMargin=36,
+            rightMargin=36,
+        )
 
-        # Generate styles for cells and table headers
-        cell_style = ParagraphStyle(
-            name='Cell',
-            parent=styles['BodyText'],
-            fontName='Times-Roman',
-            fontSize=10,
-            leading=12,
-            spaceAfter=0,
-            spaceBefore=0,
-            wordWrap='CJK',
-            alignment=1
-        )
-        cell_heading_style = ParagraphStyle(
-            name='CellHeading',
-            fontName='Times-Bold',
-            fontSize=12,
-            leading=12,
-        )
         # Prepare data for PDF tables
         property_data = [list(combined_df.columns)]
         for index, row in combined_df.iterrows():
@@ -864,83 +1055,9 @@ async def generate_report(input_file: str = Query(..., description="Input file I
         for index, row in combined_df_price.iterrows():
             price_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
         
-        # Compute column widths from header text, fit to available width
-        def _calc_col_widths(headers, font_name, font_size, available_width):
-            padding = 12  # horizontal padding per cell (left+right)
-            min_w = 0.6 * inch
-            max_w = 2.2 * inch
-            raw_widths = []
-            for h in headers:
-                text = str(h)
-                w = stringWidth(text, font_name, font_size) + 2 * padding
-                w = max(min_w, min(max_w, w))
-                raw_widths.append(w)
-            total = sum(raw_widths) or 1.0
-            if total > available_width:
-                scale = available_width / total
-                raw_widths = [max(min_w, w * scale) for w in raw_widths]
-            return raw_widths
+        property_table = _comparison_table(doc, property_data[0], property_data[1:])
+        price_table = _comparison_table(doc, price_data[0], price_data[1:])
 
-        header_font = getattr(cell_heading_style, 'fontName', 'Times-Bold')
-        header_size = getattr(cell_heading_style, 'fontSize', 12)
-        available_width = doc.width
-        property_col_widths = _calc_col_widths(property_data[0], header_font, header_size, available_width)
-        price_col_widths = _calc_col_widths(price_data[0], header_font, header_size, available_width)
-
-        # Wrap all cell content in Paragraph objects for word wrapping
-        for i, row in enumerate(property_data):
-            for j, cell in enumerate(row):
-                if i == 0:  # Header row
-                    property_data[i][j] = Paragraph(str(cell), cell_heading_style)
-                else:
-                    property_data[i][j] = Paragraph(str(cell), cell_style)
-        
-        for i, row in enumerate(price_data):
-            for j, cell in enumerate(row):
-                if i == 0:  # Header row
-                    price_data[i][j] = Paragraph(str(cell), cell_heading_style)
-                else:
-                    price_data[i][j] = Paragraph(str(cell), cell_style)
-        
-                 # Create tables
-        property_table = Table(property_data, colWidths=property_col_widths)
-        price_table = Table(price_data, colWidths=price_col_widths)
-        
-                 # Apply table styles
-        property_table.setStyle(TableStyle([
-             ('BACKGROUND', (0, 0), (-1, 0), colors.lightblue),
-             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-             ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-             ('FONTNAME', (0, 0), (-1, 0), 'Times-Roman'),
-             ('FONTSIZE', (0, 0), (-1, 0), 9),
-             ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-             ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-             ('GRID', (0, 0), (-1, -1), 1, colors.black),
-             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-             ('ALIGN', (0, 0), (0, -1), 'LEFT'),
-             ('FONTNAME', (0, 1), (0, -1), 'Times-Bold'),
-             ('FONTSIZE', (0, 1), (0, -1), 7),
-             ('BACKGROUND', (0, 1), (0, -1), colors.lightblue),
-             ('ROWBACKGROUNDS', (1, 1), (-1, -1), [colors.beige, colors.white]),
-         ]))
-        
-        price_table.setStyle(TableStyle([
-             ('BACKGROUND', (0, 0), (-1, 0), colors.lightblue),
-             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-             ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-             ('FONTNAME', (0, 0), (-1, 0), 'Times-Roman'),
-             ('FONTSIZE', (0, 0), (-1, 0), 9),
-             ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-             ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-             ('GRID', (0, 0), (-1, -1), 1, colors.black),
-             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-             ('ALIGN', (0, 0), (0, -1), 'LEFT'),
-             ('FONTNAME', (0, 1), (0, -1), 'Times-Bold'),
-             ('FONTSIZE', (0, 1), (0, -1), 7),
-             ('BACKGROUND', (0, 1), (0, -1), colors.lightblue),
-             ('ROWBACKGROUNDS', (1, 1), (-1, -1), [colors.beige, colors.white]),
-         ]))
-        
         # Define styles
         title_style = ParagraphStyle(
             name='Title',
@@ -963,6 +1080,8 @@ async def generate_report(input_file: str = Query(..., description="Input file I
             Paragraph("Property Comparison Analysis", title_style),
             Spacer(1, 20),
             Paragraph("Property Features Comparison", heading_style),
+            Paragraph("The highlighted row is the subject property.", styles['Italic']),
+            Spacer(1, 8),
             property_table,
             Spacer(1, 30),
             Paragraph("Price & Market Analysis", heading_style),
@@ -977,14 +1096,14 @@ async def generate_report(input_file: str = Query(..., description="Input file I
             sqft_chart_path = os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png')
             
             if os.path.exists(price_chart_path):
-                price_chart = Image(price_chart_path, width=7*inch, height=5*inch)
+                price_chart = Image(price_chart_path, width=doc.width, height=4.9*inch)
                 story.append(price_chart)
                 story.append(Spacer(1, 10))
             
             if os.path.exists(sqft_chart_path):
                 story.append(PageBreak())
                 story.append(Paragraph("List $/Sq Ft vs Sold $/Sq Ft", heading_style))
-                sqft_chart = Image(sqft_chart_path, width=7*inch, height=5*inch)
+                sqft_chart = Image(sqft_chart_path, width=doc.width, height=4.9*inch)
                 story.append(sqft_chart)
         except Exception as e:
             print(f"Error adding graphs to PDF: {e}")
@@ -1000,11 +1119,11 @@ async def generate_report(input_file: str = Query(..., description="Input file I
             parent=styles['BodyText'],
             fontName='Times-Roman',
             fontSize=12,
-            leading=12,
+            leading=16,
             spaceAfter=0,
         )
-        for item in appraisal_report:
-            story.append(Paragraph(f"• {item}", bullet_style))
+        for item in appraisal_report or []:
+            story.append(Paragraph(f"• {_xml_text(item)}", bullet_style))
             story.append(Spacer(1, 6))
         
         # Build the PDF
@@ -1101,26 +1220,15 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
         styles = getSampleStyleSheet()
         # Generate PDF report in temporary directory
         temp_pdf_path = os.path.join(temp_dir, "property_comparison.pdf")
-        doc = SimpleDocTemplate(temp_pdf_path, pagesize=letter, topMargin=30, bottomMargin=30, leftMargin=30, rightMargin=30)
+        doc = SimpleDocTemplate(
+            temp_pdf_path,
+            pagesize=landscape(letter),
+            topMargin=36,
+            bottomMargin=36,
+            leftMargin=36,
+            rightMargin=36,
+        )
 
-        # Generate styles for cells and table headers
-        cell_style = ParagraphStyle(
-            name='Cell',
-            parent=styles['BodyText'],
-            fontName='Times-Roman',
-            fontSize=10,
-            leading=12,
-            spaceAfter=0,
-            spaceBefore=0,
-            wordWrap='CJK',
-            alignment=1
-        )
-        cell_heading_style = ParagraphStyle(
-            name='CellHeading',
-            fontName='Times-Bold',
-            fontSize=12,
-            leading=12,
-        )
         property_data = [list(combined_df.columns)]
         for index, row in combined_df.iterrows():
             property_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
@@ -1129,82 +1237,8 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
         for index, row in combined_df_price.iterrows():
             price_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
         
-        # Compute column widths from header text, fit to available width
-        def _calc_col_widths(headers, font_name, font_size, available_width):
-            padding = 12  # horizontal padding per cell (left+right)
-            min_w = 0.6 * inch
-            max_w = 2.2 * inch
-            raw_widths = []
-            for h in headers:
-                text = str(h)
-                w = stringWidth(text, font_name, font_size) + 2 * padding
-                w = max(min_w, min(max_w, w))
-                raw_widths.append(w)
-            total = sum(raw_widths) or 1.0
-            if total > available_width:
-                scale = available_width / total
-                raw_widths = [max(min_w, w * scale) for w in raw_widths]
-            return raw_widths
-
-        header_font = getattr(cell_heading_style, 'fontName', 'Times-Bold')
-        header_size = getattr(cell_heading_style, 'fontSize', 12)
-        available_width = doc.width
-        property_col_widths = _calc_col_widths(property_data[0], header_font, header_size, available_width)
-        price_col_widths = _calc_col_widths(price_data[0], header_font, header_size, available_width)
-
-        # Wrap all cell content in Paragraph objects for word wrapping
-        for i, row in enumerate(property_data):
-            for j, cell in enumerate(row):
-                if i == 0:  # Header row
-                    property_data[i][j] = Paragraph(str(cell), cell_heading_style)
-                else:
-                    property_data[i][j] = Paragraph(str(cell), cell_style)
-        
-        for i, row in enumerate(price_data):
-            for j, cell in enumerate(row):
-                if i == 0:  # Header row
-                    price_data[i][j] = Paragraph(str(cell), cell_heading_style)
-                else:
-                    price_data[i][j] = Paragraph(str(cell), cell_style)
-        
-                 # Create tables
-        property_table = Table(property_data, colWidths=property_col_widths)
-        price_table = Table(price_data, colWidths=price_col_widths)
-        # Apply table styles
-        property_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.lightblue),
-            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Times-Roman'),
-            ('FONTSIZE', (0, 0), (-1, 0), 9),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-            ('GRID', (0, 0), (-1, -1), 1, colors.black),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('ALIGN', (0, 0), (0, -1), 'LEFT'),
-            ('FONTNAME', (0, 1), (0, -1), 'Times-Bold'),
-            ('FONTSIZE', (0, 1), (0, -1), 7),
-            ('BACKGROUND', (0, 1), (0, -1), colors.lightblue),
-            ('ROWBACKGROUNDS', (1, 1), (-1, -1), [colors.beige, colors.white]),
-        ]))
-        
-        price_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.lightblue),
-            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Times-Roman'),
-            ('FONTSIZE', (0, 0), (-1, 0), 9),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-            ('GRID', (0, 0), (-1, -1), 1, colors.black),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('ALIGN', (0, 0), (0, -1), 'LEFT'),
-            ('FONTNAME', (0, 1), (0, -1), 'Times-Bold'),
-            ('FONTSIZE', (0, 1), (0, -1), 7),
-            ('BACKGROUND', (0, 1), (0, -1), colors.lightblue),
-            ('ROWBACKGROUNDS', (1, 1), (-1, -1), [colors.beige, colors.white]),
-        ]))
-        
+        property_table = _comparison_table(doc, property_data[0], property_data[1:])
+        price_table = _comparison_table(doc, price_data[0], price_data[1:])
         # Define styles
         title_style = ParagraphStyle(
             name='Title',
@@ -1227,6 +1261,8 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
             Paragraph("Property Comparison Analysis", title_style),
             Spacer(1, 20),
             Paragraph("Property Features Comparison", heading_style),
+            Paragraph("The highlighted row is the subject property.", styles['Italic']),
+            Spacer(1, 8),
             property_table,
             Spacer(1, 30),
             Paragraph("Price & Market Analysis", heading_style),
@@ -1241,14 +1277,14 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
             sqft_chart_path = os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png')
             
             if os.path.exists(price_chart_path):
-                price_chart = Image(price_chart_path, width=7*inch, height=5*inch)
+                price_chart = Image(price_chart_path, width=doc.width, height=4.9*inch)
                 story.append(price_chart)
                 story.append(Spacer(1, 10))
             
             if os.path.exists(sqft_chart_path):
                 story.append(PageBreak())
                 story.append(Paragraph("List $/Sq Ft vs Sold $/Sq Ft", heading_style))
-                sqft_chart = Image(sqft_chart_path, width=7*inch, height=5*inch)
+                sqft_chart = Image(sqft_chart_path, width=doc.width, height=4.9*inch)
                 story.append(sqft_chart)
         except Exception as e:
             print(f"Error adding graphs to PDF: {e}")
@@ -1264,11 +1300,11 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
             parent=styles['BodyText'],
             fontName='Times-Roman',
             fontSize=12,
-            leading=12,
+            leading=16,
             spaceAfter=0,
         )
-        for item in appraisal_report:
-            story.append(Paragraph(f"• {item}", bullet_style))
+        for item in appraisal_report or []:
+            story.append(Paragraph(f"• {_xml_text(item)}", bullet_style))
             story.append(Spacer(1, 6))
         
         # Build the PDF
