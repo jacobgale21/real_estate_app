@@ -13,6 +13,7 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
 from reportlab.platypus import Image, PageBreak
+from reportlab.pdfgen import canvas as pdf_canvas
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
@@ -369,6 +370,561 @@ def _append_narrative(story, text, style):
     for paragraph in paragraphs:
         story.append(Paragraph(_xml_text(paragraph).replace("\n", "<br/>"), style))
         story.append(Spacer(1, 8))
+
+
+def _blank(value):
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except TypeError:
+        return False
+
+
+def _number(value):
+    if _blank(value):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    cleaned = re.sub(r"[^0-9.\-]", "", str(value))
+    if cleaned in ("", ".", "-", "-."):
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _text_value(value, fallback=""):
+    if _blank(value):
+        return fallback
+    return str(value).strip()
+
+
+def _whole(value, fallback="—"):
+    number = _number(value)
+    if number is None:
+        text = _text_value(value, fallback)
+        return text or fallback
+    if float(number).is_integer():
+        return str(int(number))
+    return f"{number:g}"
+
+
+def _plain(value):
+    text = str(value or "")
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    return text.replace("*", "")
+
+
+def _clip(value, limit):
+    text = " ".join(_plain(value).split())
+    if len(text) <= limit:
+        return text
+    shortened = text[:limit].rsplit(" ", 1)[0].rstrip(".,;:")
+    return f"{shortened}."
+
+
+def _property_records(property_df, price_df, features_df):
+    count = len(property_df.index)
+    records = []
+    for index in range(count):
+        living = _number(_cell(property_df, index, "Living Sq Ft"))
+        listed = _number(_cell(price_df, index, "List Price"))
+        sold = _number(_cell(price_df, index, "Sold Price"))
+        records.append({
+            "address": _text_value(_cell(property_df, index, "Address"), "Property"),
+            "short": " ".join(_text_value(_cell(property_df, index, "Address"), "Property").split()[:3]),
+            "year": _whole(_cell(property_df, index, "Year Built")),
+            "living": living,
+            "total": _number(_cell(property_df, index, "Total Sq Ft")),
+            "beds": _whole(_cell(property_df, index, "Bedrooms")),
+            "baths": _whole(_cell(property_df, index, "Bathrooms (Full)")),
+            "status": _text_value(_cell(property_df, index, "Status"), "Active" if index == 0 else "Closed"),
+            "subdivision": _text_value(_cell(property_df, index, "Subdivision"), ""),
+            "pool": _text_value(_cell(property_df, index, "Private Pool"), ""),
+            "list": listed,
+            "sold": sold,
+            "dom": _number(_cell(price_df, index, "DOM")),
+            "interior": _text_value(_cell(features_df, index, "Interior")),
+            "exterior": _text_value(_cell(features_df, index, "Exterior")),
+        })
+    return records
+
+
+def _cell(frame, index, column):
+    if frame is None or column not in getattr(frame, "columns", []) or index >= len(frame.index):
+        return None
+    return frame.iloc[index][column]
+
+
+def _value_inputs(records):
+    """Select the closest closed sales for the comparison cards. The price comes from Gemini."""
+    subject = records[0]
+    sold = [item for item in records[1:] if item["sold"] and item["living"]]
+    if subject["living"]:
+        sold.sort(key=lambda item: abs(item["living"] - subject["living"]))
+    return {
+        "subject": subject,
+        "sold": sold,
+        "primary": sold[:2],
+        "estimate": None,
+        "low": None,
+        "high": None,
+    }
+
+
+def _apply_predicted_price(info, price):
+    info = dict(info)
+    info["estimate"] = price
+    info["low"] = None if price is None else price - 50000
+    info["high"] = None if price is None else price + 50000
+    return info
+
+
+def _money(value):
+    if value is None:
+        return "—"
+    return f"${value:,.0f}"
+
+
+def _complete_narrative(narrative, records, info):
+    subject = records[0]
+    narrative = dict(narrative or {})
+    if not narrative.get("executive"):
+        if info["estimate"]:
+            narrative["executive"] = (
+                f"The comparable sales indicate {_money(info['estimate'])} for {subject['address']}. "
+                f"The asking price of {_money(subject['list'])} should be reviewed against that range."
+            )
+        else:
+            narrative["executive"] = (
+                f"{subject['address']} is the subject property. A predicted price was not returned "
+                "from the comparable sales."
+            )
+    if not narrative.get("comparables"):
+        narrative["comparables"] = "The comparables were selected from the MLS reports uploaded with the subject property."
+    if not narrative.get("context"):
+        narrative["context"] = "Larger or differently configured homes are shown as neighborhood context rather than direct matches."
+    if not narrative.get("market"):
+        narrative["market"] = "Asking prices and closed prices are shown separately. Price per square foot uses living area."
+    if not narrative.get("valuation"):
+        if info["estimate"]:
+            narrative["valuation"] = (
+                f"The indicated value of {_money(info['estimate'])} comes from comparing the subject "
+                "with the sold homes, weighting closer matches more heavily and adjusting for feature differences."
+            )
+        else:
+            narrative["valuation"] = "A predicted price was not returned from the comparable sales."
+    narrative["upward"] = narrative.get("upward") or ["Features reported only on the subject property"]
+    narrative["downward"] = narrative.get("downward") or ["Differences in size, age, or condition versus the closest closed sales"]
+    if not narrative.get("limits"):
+        narrative["limits"] = (
+            "This is a pricing discussion from the uploaded MLS reports, not a formal appraisal. "
+            "Verify sale dates, condition, and concessions before relying on the range."
+        )
+    return narrative
+
+
+class DesignedCmaReport:
+    """Four-page comparative market report in the redesigned report layout."""
+
+    INK = "#18343B"
+    TEAL = "#126D69"
+    DEEP = "#104D4D"
+    MUTED = "#52676F"
+    LINE = "#D9E4E3"
+    PALE = "#EAF4F1"
+    LIGHT = "#F4F7F7"
+    WHITE = "#FFFFFF"
+    AMBER = "#A75D16"
+    SLATE = "#879EA6"
+
+    def __init__(self, path, records, narrative, info, is_rental):
+        self.records = records
+        self.narrative = narrative
+        self.info = info
+        self.is_rental = is_rental
+        self.canvas = pdf_canvas.Canvas(path, pagesize=letter)
+        self.canvas.setTitle(f"Comparative Market Analysis | {records[0]['address']}")
+        self.canvas.setAuthor("Property Comparison Report")
+        self.width, self.height = letter
+        self.margin = 42
+        self.content_width = self.width - 2 * self.margin
+
+    def save(self):
+        self._executive_page()
+        self._comparables_page()
+        self._market_page()
+        self._valuation_page()
+        self.canvas.save()
+
+    def _color(self, value):
+        return colors.HexColor(value)
+
+    def _rect(self, x, y, w, h, fill, stroke=None, radius=0):
+        self.canvas.setFillColor(self._color(fill))
+        self.canvas.setStrokeColor(self._color(stroke or fill))
+        self.canvas.setLineWidth(0.65)
+        top = self.height - y - h
+        if radius:
+            self.canvas.roundRect(x, top, w, h, radius, stroke=bool(stroke), fill=1)
+        else:
+            self.canvas.rect(x, top, w, h, stroke=bool(stroke), fill=1)
+
+    def _line(self, x, y, x2, y2, stroke=None, width=0.7):
+        self.canvas.setStrokeColor(self._color(stroke or self.LINE))
+        self.canvas.setLineWidth(width)
+        self.canvas.line(x, self.height - y, x2, self.height - y2)
+
+    def _text(self, x, y, value, size=11, font="Helvetica", fill=None, align="left"):
+        self.canvas.setFont(font, size)
+        self.canvas.setFillColor(self._color(fill or self.INK))
+        draw = {
+            "left": self.canvas.drawString,
+            "right": self.canvas.drawRightString,
+            "center": self.canvas.drawCentredString,
+        }[align]
+        draw(x, self.height - y - size, str(value))
+
+    def _paragraph(self, value, width, size=11, leading=None, fill=None):
+        style = ParagraphStyle(
+            "cma",
+            fontName="Helvetica",
+            fontSize=size,
+            leading=leading or size * 1.42,
+            textColor=self._color(fill or self.INK),
+        )
+        rich = _xml_text(_plain(value)).replace("\n", "<br/>")
+        paragraph = Paragraph(rich, style)
+        _, height = paragraph.wrap(width, self.height)
+        return paragraph, height
+
+    def _para(self, x, y, value, width, size=11, leading=None, fill=None):
+        paragraph, height = self._paragraph(value, width, size, leading, fill)
+        paragraph.drawOn(self.canvas, x, self.height - y - height)
+        return height
+
+    def _header(self, section_name):
+        subject = self.records[0]
+        place = subject["subdivision"] or "Property comparison"
+        self._rect(0, 0, self.width, 7, self.TEAL)
+        self._text(self.margin, 23, f"PROPERTY COMPARISON  /  {place.upper()[:42]}", 9, "Helvetica-Bold", self.TEAL)
+        self._text(self.width - self.margin, 23, section_name.upper(), 9, "Helvetica-Bold", self.MUTED, "right")
+        self._line(self.margin, 43, self.width - self.margin, 43)
+
+    def _footer(self, page):
+        self._line(self.margin, 744, self.width - self.margin, 744)
+        self._text(self.margin, 753, "Source: MLS reports uploaded for this comparison.", 8, "Helvetica", self.MUTED)
+        self._text(self.width - self.margin, 753, f"{page:02d} / 04", 9, "Helvetica-Bold", self.TEAL, "right")
+        self._text(self.margin, 766, "Comparative market analysis  |  Not a formal appraisal", 8, "Helvetica", self.MUTED)
+        self.canvas.showPage()
+
+    def _psf(self, record, sold=False):
+        amount = record["sold"] if sold else record["list"]
+        if not amount or not record["living"]:
+            return None
+        return amount / record["living"]
+
+    def _executive_page(self):
+        subject = self.info["subject"]
+        estimate = self.info["estimate"]
+        low, high = self.info["low"], self.info["high"]
+        self._header("Executive summary")
+        self._text(self.margin, 61, "COMPARATIVE MARKET ANALYSIS", 10, "Helvetica-Bold", self.TEAL)
+        self._text(self.margin, 80, subject["address"], 26, "Helvetica-Bold")
+        subtitle = "  |  ".join(part for part in [subject["subdivision"], subject["status"]] if part)
+        self._text(self.margin, 116, subtitle or "Subject property", 12, "Helvetica", self.MUTED)
+        living = f"{subject['living']:,.0f} living sq ft" if subject["living"] else "Living area not reported"
+        pool = "Private pool" if subject["pool"].lower() in ("yes", "y", "private") else subject["pool"]
+        specs = "  /  ".join(part for part in [
+            f"{subject['beds']} bedrooms" if subject["beds"] != "—" else "",
+            f"{subject['baths']} baths" if subject["baths"] != "—" else "",
+            living,
+            pool,
+        ] if part)
+        self._text(self.margin, 142, specs, 11, "Helvetica-Bold")
+        self._rect(self.margin, 168, self.content_width, 128, self.DEEP, radius=10)
+        self._text(self.margin + 18, 184, "INDICATED MARKET VALUE", 10, "Helvetica-Bold", "#B8E1DA")
+        self._text(self.margin + 18, 206, _money(estimate), 32, "Helvetica-Bold", self.WHITE)
+        basis = "Predicted from the comparable sales" if estimate else "A predicted price was not returned"
+        self._text(self.margin + 18, 258, basis, 10, "Helvetica", "#DBECE9")
+        self._line(375, 188, 375, 276, "#518181")
+        self._text(392, 190, "Current asking price", 10, "Helvetica", "#DBECE9")
+        self._text(392, 210, _money(subject["list"]), 22, "Helvetica-Bold", self.WHITE)
+        if estimate and subject["list"]:
+            gap = subject["list"] - estimate
+            relation = f"{_money(abs(gap))} {'above' if gap > 0 else 'below'} estimate"
+            self._text(392, 250, relation, 10, "Helvetica-Bold", "#DBECE9")
+        self._text(self.margin, 318, "Indicated value range", 13, "Helvetica-Bold")
+        if subject["list"]:
+            self._text(self.width - self.margin, 319, f"Asking price: {_money(subject['list'])}", 10, "Helvetica-Bold", self.AMBER, "right")
+        if estimate:
+            self._range_bar(370, low, estimate, high, subject["list"])
+        else:
+            self._para(self.margin, 348, "A predicted price was not returned, so a range could not be drawn.", self.content_width, 11, 15, self.MUTED)
+        self._kpis(470)
+        self._text(self.margin, 572, "What the evidence suggests", 16, "Helvetica-Bold")
+        self._para(self.margin, 598, _clip(self.narrative["executive"], 340), self.content_width, 11, 15.5)
+        self._rect(self.margin, 680, self.content_width, 48, self.PALE, radius=6)
+        self._text(self.margin + 12, 688, "PRICING DISCUSSION", 9, "Helvetica-Bold", self.TEAL)
+        self._para(
+            self.margin + 12,
+            704,
+            f"Review {_money(estimate)} with the agent after verifying sale dates, condition, and current competition.",
+            self.content_width - 24,
+            10,
+            13,
+        )
+        self._footer(1)
+
+    def _range_bar(self, y, low, estimate, high, asking):
+        left, right = self.margin + 16, self.width - self.margin - 16
+        self._rect(left, y, right - left, 10, self.PALE, radius=5)
+        self._line(left, y + 5, right, y + 5, "#92C8BE", 3)
+        span = max(high - low, 1)
+        def marker(amount):
+            return left + (right - left) * min(1, max(0, (amount - low) / span))
+        mid = marker(estimate)
+        self._line(mid, y - 12, mid, y + 19, self.TEAL, 1.5)
+        self.canvas.setFillColor(self._color(self.TEAL))
+        self.canvas.circle(mid, self.height - (y + 5), 5, fill=1, stroke=0)
+        if asking:
+            ask = marker(asking)
+            self._line(ask, y - 13, ask, y + 15, self.AMBER, 1.5)
+        self._text(left, y + 24, _money(low), 10, "Helvetica-Bold", self.MUTED)
+        self._text(mid, y + 24, _money(estimate), 10, "Helvetica-Bold", self.TEAL, "center")
+        self._text(right, y + 24, _money(high), 10, "Helvetica-Bold", self.MUTED, "right")
+        self._text(mid, y - 28, "Estimate", 9, "Helvetica-Bold", self.TEAL, "center")
+
+    def _kpis(self, y):
+        subject = self.info["subject"]
+        estimate = self.info["estimate"]
+        width = (self.content_width - 20) / 3
+        if estimate and subject["list"]:
+            gap = (subject["list"] - estimate) / estimate
+            ask_value = f"{gap:+.1%}"
+        else:
+            ask_value = "—"
+        closed_dom = [item["dom"] for item in self.records[1:] if item["dom"] is not None]
+        median_dom = "—"
+        if closed_dom:
+            ordered = sorted(closed_dom)
+            midpoint = len(ordered) // 2
+            if len(ordered) % 2:
+                middle = ordered[midpoint]
+            else:
+                middle = (ordered[midpoint - 1] + ordered[midpoint]) / 2
+            median_dom = f"{middle:.0f}" if float(middle).is_integer() else f"{middle:.1f}"
+        subject_dom = f"{subject['dom']:.0f}" if subject["dom"] is not None else "—"
+        cards = [
+            ("ASK VS ESTIMATE", ask_value, "Relative to indicated value"),
+            ("DAYS ON MARKET", subject_dom, f"Closed comp median: {median_dom} days"),
+            ("COMPARABLE SALES", str(len(self.info["sold"])), f"{len(self.info['primary'])} closest matches"),
+        ]
+        for index, (label, value, detail) in enumerate(cards):
+            x = self.margin + index * (width + 10)
+            self._rect(x, y, width, 78, self.LIGHT, self.LINE, 7)
+            self._text(x + 12, y + 10, label, 8, "Helvetica-Bold", self.MUTED)
+            self._text(x + 12, y + 26, value, 18, "Helvetica-Bold")
+            self._para(x + 12, y + 52, detail, width - 24, 8.5, 11, self.MUTED)
+
+    def _comparables_page(self):
+        self._header("Comparable properties")
+        self._text(self.margin, 61, "01  /  PROPERTY MATCH", 9, "Helvetica-Bold", self.TEAL)
+        self._text(self.margin, 78, "Which homes are most comparable?", 22, "Helvetica-Bold")
+        self._para(self.margin, 108, "The closest matches are prioritized by living area. Larger or less similar homes are neighborhood context.", self.content_width, 10.5, 14, self.MUTED)
+        primary = self.info["primary"]
+        self._text(self.margin, 150, "PRIMARY COMPARABLES", 10, "Helvetica-Bold", self.TEAL)
+        if not primary:
+            self._para(self.margin, 172, "No closed sale included both a sold price and living area.", self.content_width, 11, 15)
+            card_bottom = 210
+        else:
+            card_width = (self.content_width - 12) / max(len(primary), 1)
+            for index, item in enumerate(primary[:2]):
+                x = self.margin + index * (card_width + 12)
+                self._rect(x, 168, card_width, 118, self.PALE, self.LINE, 8)
+                self._text(x + 12, 178, f"0{index + 1}  /  CLOSEST MATCH", 9, "Helvetica-Bold", self.TEAL)
+                self._text(x + 12, 196, item["short"], 14, "Helvetica-Bold")
+                self._text(x + 12, 218, _money(item["sold"]), 20, "Helvetica-Bold")
+                psf = self._psf(item, sold=True)
+                if psf:
+                    self._text(x + card_width - 12, 226, f"${psf:,.2f}/sq ft", 10, "Helvetica-Bold", self.TEAL, "right")
+                self._text(x + 12, 252, f"{item['living']:,.0f} sq ft  /  {item['beds']} beds  /  {item['baths']} baths", 10, "Helvetica")
+                if item["living"] and self.info["subject"]["living"]:
+                    diff = item["living"] - self.info["subject"]["living"]
+                    relation = f"{abs(diff):,.0f} sq ft {'smaller' if diff < 0 else 'larger'} than subject"
+                    self._text(x + 12, 268, relation, 9, "Helvetica", self.MUTED)
+            card_bottom = 300
+        self._text(self.margin, card_bottom + 8, "Property characteristics", 14, "Helvetica-Bold")
+        rows = []
+        for item in self.records[:6]:
+            rows.append([
+                item["short"],
+                item["year"],
+                f"{item['living']:,.0f}" if item["living"] else "—",
+                f"{item['total']:,.0f}" if item["total"] else "—",
+                item["beds"],
+                item["baths"],
+                item["status"],
+            ])
+        columns = [("Property", 168, "left"), ("Built", 52, "right"), ("Living\nsq ft", 70, "right"), ("Total\nsq ft", 70, "right"), ("Beds", 48, "right"), ("Baths", 62, "right"), ("Status", 58, "right")]
+        table_bottom = self._table(card_bottom + 32, columns, rows, highlight=(0,), row_height=28)
+        self._text(self.margin, table_bottom + 16, "Shared characteristics", 14, "Helvetica-Bold")
+        shared_height = self._para(self.margin, table_bottom + 36, _clip(self.narrative["comparables"], 280), self.content_width, 10.5, 14.5)
+        context_y = table_bottom + 52 + shared_height
+        if context_y < 700:
+            self._text(self.margin, context_y, "Context comparables", 14, "Helvetica-Bold")
+            self._para(self.margin, context_y + 20, _clip(self.narrative["context"], 280), self.content_width, 10.5, 14.5)
+        self._footer(2)
+
+    def _market_page(self):
+        self._header("Pricing and market analysis")
+        self._text(self.margin, 61, "02  /  MARKET EVIDENCE", 9, "Helvetica-Bold", self.TEAL)
+        self._text(self.margin, 78, "Pricing and market time", 22, "Helvetica-Bold")
+        self._para(self.margin, 108, "Asking and closed prices are kept separate. Price per square foot uses living area.", self.content_width, 10.5, 14, self.MUTED)
+        shown = self.records[:5]
+        psf_values = []
+        for item in shown:
+            psf_values.append(self._psf(item, sold=item is not self.records[0] and item["sold"]))
+        max_psf = max([value for value in psf_values if value] or [1])
+        max_dom = max([item["dom"] or 0 for item in shown] or [1])
+        panel_width = (self.content_width - 14) / 2
+        panels = [
+            ("Price per sq ft", "Subject ask vs. closed sales", max_psf * 1.15, lambda item: self._psf(item, sold=item is not self.records[0] and bool(item["sold"])), lambda value: f"${value:,.0f}"),
+            ("Days on market", "Active listing vs. closed sales", max(max_dom * 1.15, 1), lambda item: item["dom"], lambda value: f"{value:.0f} d"),
+        ]
+        chart_y = 150
+        chart_height = 78 + len(shown) * 28
+        for index, (title, detail, maximum, reader, formatter) in enumerate(panels):
+            x = self.margin + index * (panel_width + 14)
+            self._rect(x, chart_y, panel_width, chart_height, self.WHITE, self.LINE, 7)
+            self._text(x + 12, chart_y + 10, title, 14, "Helvetica-Bold")
+            self._text(x + 12, chart_y + 30, detail, 9, "Helvetica", self.MUTED)
+            for row, item in enumerate(shown):
+                y = chart_y + 50 + row * 28
+                value = reader(item)
+                self._text(x + 12, y, item["short"], 9, "Helvetica-Bold" if row == 0 else "Helvetica")
+                self._text(x + panel_width - 12, y, "—" if value is None else formatter(value), 9, "Helvetica-Bold", self.TEAL if row == 0 else self.MUTED, "right")
+                bar_width = panel_width - 24
+                self._rect(x + 12, y + 14, bar_width, 6, self.LIGHT, radius=3)
+                if value and maximum:
+                    self._rect(x + 12, y + 14, bar_width * min(value / maximum, 1), 6, self.TEAL if row == 0 else self.SLATE, radius=3)
+        self._text(self.margin, chart_y + chart_height + 14, "Transaction comparison", 14, "Helvetica-Bold")
+        rows = []
+        for item in shown:
+            sold_ratio = f"{item['sold'] / item['list']:.1%}" if item["sold"] and item["list"] else "—"
+            rows.append([
+                item["short"],
+                _money(item["list"]),
+                _money(item["sold"]),
+                f"${self._psf(item):,.2f}" if self._psf(item) else "—",
+                f"${self._psf(item, sold=True):,.2f}" if self._psf(item, sold=True) else "—",
+                sold_ratio,
+                f"{item['dom']:.0f}" if item["dom"] is not None else "—",
+            ])
+        columns = [("Property", 120, "left"), ("List price", 78, "right"), ("Sold price", 78, "right"), ("List\n$/sq ft", 62, "right"), ("Sold\n$/sq ft", 62, "right"), ("Sold /\nlist", 58, "right"), ("DOM", 40, "right")]
+        table_bottom = self._table(chart_y + chart_height + 36, columns, rows, highlight=(0,), row_height=26)
+        if table_bottom < 690:
+            self._text(self.margin, table_bottom + 14, "Market observations", 14, "Helvetica-Bold")
+            self._para(self.margin, table_bottom + 34, _clip(self.narrative["market"], 320), self.content_width, 10.5, 14.5)
+        self._footer(3)
+
+    def _valuation_page(self):
+        info = self.info
+        self._header("Valuation justification")
+        self._text(self.margin, 61, "03  /  VALUE CONCLUSION", 9, "Helvetica-Bold", self.TEAL)
+        self._text(self.margin, 78, "How the estimate was derived", 22, "Helvetica-Bold")
+        self._para(self.margin, 108, "The indicated value is predicted from the sold comparables and their features. The discussion range is $50,000 on either side of that price.", self.content_width, 10.5, 14, self.MUTED)
+        self._rect(self.margin, 150, self.content_width, 78, self.DEEP, radius=8)
+        self._text(self.margin + 16, 162, "INDICATED MARKET VALUE", 9, "Helvetica-Bold", "#B8E1DA")
+        self._text(self.margin + 16, 184, _money(info["estimate"]), 22, "Helvetica-Bold", self.WHITE)
+        self._text(self.margin + 16, 214, "Predicted from the comparable sales, adjusted for size and features", 9, "Helvetica", "#DBECE9")
+        self._text(self.margin, 248, "Why this price", 14, "Helvetica-Bold")
+        groups = [
+            ("Potential upward support", self.narrative["upward"][:4], self.PALE, self.TEAL),
+            ("Potential downward pressure", self.narrative["downward"][:4], self.LIGHT, self.MUTED),
+        ]
+        column_width = (self.content_width - 12) / 2
+        text_width = column_width - 40
+        box_height = 56
+        for _, items, _, _ in groups:
+            content_height = 48
+            for item in items:
+                _, item_height = self._paragraph(item, text_width, 10, 13)
+                content_height += item_height + 8
+            box_height = max(box_height, content_height)
+        range_block = 78
+        limits_block = 46
+        prose_room = max(32, 730 - 270 - 16 - 22 - box_height - 18 - range_block - 14 - limits_block)
+        valuation = _clip(self.narrative["valuation"], 460)
+        _, prose_height = self._paragraph(valuation, self.content_width, 10.7, 15)
+        while valuation and prose_height > prose_room and len(valuation) > 40:
+            valuation = _clip(valuation, max(40, int(len(valuation) * 0.8)))
+            _, prose_height = self._paragraph(valuation, self.content_width, 10.7, 15)
+        self._para(self.margin, 270, valuation, self.content_width, 10.7, 15)
+        factor_y = 286 + prose_height
+        self._text(self.margin, factor_y, "Factors considered", 14, "Helvetica-Bold")
+        factor_y += 22
+        for index, (title, items, background, bullet) in enumerate(groups):
+            x = self.margin + index * (column_width + 12)
+            self._rect(x, factor_y, column_width, box_height, background, self.LINE, 7)
+            self._text(x + 12, factor_y + 12, title, 12, "Helvetica-Bold", self.TEAL if index == 0 else self.INK)
+            item_y = factor_y + 36
+            for item in items:
+                self.canvas.setFillColor(self._color(bullet))
+                self.canvas.circle(x + 16, self.height - (item_y + 6), 2, stroke=0, fill=1)
+                item_y += self._para(x + 24, item_y, item, text_width, 10, 13) + 8
+        range_y = factor_y + box_height + 16
+        self._text(self.margin, range_y, "Recommended discussion range", 14, "Helvetica-Bold")
+        if info["low"] and info["high"]:
+            self._text(self.margin, range_y + 24, f"{_money(info['low'])}  –  {_money(info['high'])}", 20, "Helvetica-Bold", self.TEAL)
+        self._para(self.margin, range_y + 54, f"The indicated value of {_money(info['estimate'])} is a starting point for an agent-led pricing discussion, not a guaranteed sale price.", self.content_width, 10.5, 14)
+        self._footer(4)
+
+    def _table(self, y, columns, rows, highlight=(), row_height=30):
+        header_height = 32
+        total_width = sum(width for _, width, _ in columns) or 1
+        scale = self.content_width / total_width
+        columns = [(label, width * scale, align) for label, width, align in columns]
+        self._rect(self.margin, y, self.content_width, header_height, self.DEEP)
+        x = self.margin
+        for label, width, align in columns:
+            for line_index, line in enumerate(label.split("\n")):
+                anchor = x + 8 if align == "left" else x + width - 8
+                self._text(anchor, y + 5 + line_index * 11, line, 8, "Helvetica-Bold", self.WHITE, align)
+            x += width
+        y += header_height
+        for index, row in enumerate(rows):
+            background = self.PALE if index in highlight else (self.WHITE if index % 2 == 0 else self.LIGHT)
+            self._rect(self.margin, y, self.content_width, row_height, background)
+            self._line(self.margin, y + row_height, self.width - self.margin, y + row_height)
+            x = self.margin
+            for column_index, (value, (_, width, align)) in enumerate(zip(row, columns)):
+                anchor = x + 8 if align == "left" else x + width - 8
+                weight = "Helvetica-Bold" if column_index == 0 or index in highlight else "Helvetica"
+                fill = self.TEAL if index in highlight else self.INK
+                self._text(anchor, y + (row_height - 10) / 2, value, 9, weight, fill, align)
+                x += width
+            y += row_height
+        return y
+
+
+def write_designed_cma(path, property_df, price_df, features_df, is_rental):
+    records = _property_records(property_df, price_df, features_df)
+    if not records:
+        raise ValueError("No property data was available for the report")
+    info = _apply_predicted_price(_value_inputs(records), None)
+    narrative = generate_gemini_appraisal(property_df, price_df, features_df)
+    info = _apply_predicted_price(info, narrative.get("price"))
+    narrative = _complete_narrative(narrative, records, info)
+    DesignedCmaReport(path, records, narrative, info, is_rental).save()
+    return [
+        narrative["executive"],
+        narrative["comparables"],
+        narrative["market"],
+        narrative["valuation"],
+    ]
 
 
 def _header_markup(value):
@@ -1027,121 +1583,19 @@ async def generate_report(input_file: str = Query(..., description="Input file I
         comparison_file_ids = [fid.strip() for fid in comparison_files.split(",")]
         
         all_property_info, all_price_info, all_features_info, is_rental = combine_to_dataframe(comparison_file_ids, None, input_file)
-        
-        # Generate graphs
-        generate_graphs(all_price_info, is_rental)
-        
-        # Generate appraisal report
-        input_sq_ft = all_property_info['Living Sq Ft'].iloc[0]
-        introduction, appraisal = generate_gemini_appraisal(
-            all_property_info, all_price_info, all_features_info
-        )
-        appraisal_report = [introduction, appraisal]
 
-        # Create DataFrames
         combined_df = all_property_info
-        combined_df_price = all_price_info 
+        combined_df_price = all_price_info
         combined_df_features = all_features_info
 
-        # Here generate prompt for chatgpt and prompt chatgpt api to give response
-        # Break down the features to chatgpt5 and everything else to chatgpt4o-mini to minimize costs
-
-        # Styles for PDF report
-        styles = getSampleStyleSheet()
-        # Generate PDF report in temporary directory
         temp_pdf_path = os.path.join(temp_dir, "property_comparison.pdf")
-        doc = SimpleDocTemplate(
+        appraisal_report = write_designed_cma(
             temp_pdf_path,
-            pagesize=landscape(letter),
-            topMargin=36,
-            bottomMargin=36,
-            leftMargin=36,
-            rightMargin=36,
+            combined_df,
+            combined_df_price,
+            combined_df_features,
+            is_rental,
         )
-
-        # Prepare data for PDF tables
-        property_data = [list(combined_df.columns)]
-        for index, row in combined_df.iterrows():
-            property_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
-        
-        price_data = [list(combined_df_price.columns)]
-        for index, row in combined_df_price.iterrows():
-            price_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
-        
-        property_table = _comparison_table(doc, property_data[0], property_data[1:])
-        price_table = _comparison_table(doc, price_data[0], price_data[1:])
-
-        # Define styles
-        title_style = ParagraphStyle(
-            name='Title',
-            parent=styles['Title'],
-            fontSize=24,
-            spaceAfter=30,
-            alignment=1
-        )
-        
-        heading_style = ParagraphStyle(
-            name='Heading1',
-            parent=styles['Heading1'],
-            fontSize=18,
-            spaceAfter=12,
-            spaceBefore=12
-        )
-        narrative_style = ParagraphStyle(
-            name='Narrative',
-            parent=styles['BodyText'],
-            fontName='Times-Roman',
-            fontSize=14,
-            leading=20,
-        )
-        
-        # Build PDF story
-        story = [
-            Paragraph("Property Comparison Analysis", title_style),
-            Spacer(1, 8),
-            Paragraph("Introduction", heading_style),
-        ]
-        _append_narrative(story, introduction, narrative_style)
-        story.extend([
-            Spacer(1, 12),
-            Paragraph("Property Features Comparison", heading_style),
-            Paragraph("The highlighted row is the subject property.", styles['Italic']),
-            Spacer(1, 8),
-            property_table,
-            Spacer(1, 30),
-            Paragraph("Price & Market Analysis", heading_style),
-            price_table,
-            PageBreak(),
-            Paragraph("List Price vs Sold Price", heading_style),
-        ])
-        
-        # Add graphs
-        try:
-            price_chart_path = os.path.join(temp_dir, 'list_price_vs_sold_price.png')
-            sqft_chart_path = os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png')
-            
-            if os.path.exists(price_chart_path):
-                price_chart = Image(price_chart_path, width=doc.width, height=4.9*inch)
-                story.append(price_chart)
-                story.append(Spacer(1, 10))
-            
-            if os.path.exists(sqft_chart_path):
-                story.append(PageBreak())
-                story.append(Paragraph("List Price/Sq Ft vs Sold Price/Sq Ft", heading_style))
-                sqft_chart = Image(sqft_chart_path, width=doc.width, height=4.9*inch)
-                story.append(sqft_chart)
-        except Exception as e:
-            print(f"Error adding graphs to PDF: {e}")
-        
-        # Add appraisal report
-        appraisal = appraisal_report[1] if appraisal_report and len(appraisal_report) > 1 else ""
-        if appraisal:
-            story.append(PageBreak())
-            story.append(Paragraph("Appraisal Report", heading_style))
-            _append_narrative(story, appraisal, narrative_style)
-
-        # Build the PDF
-        doc.build(story)
         
         # Generate unique report ID
         report_id = f"report_{uuid.uuid4().hex[:8]}"
@@ -1218,111 +1672,19 @@ async def generate_report_manual(manual_data: ManualInputData, comparison_files:
         comparison_file_ids = [fid.strip() for fid in comparison_files.split(",")]
         
         all_property_info, all_price_info, all_features_info, is_rental = combine_to_dataframe(comparison_file_ids, manual_data=manual_data, input_file=None)
-        
-        
-        generate_graphs(all_price_info, manual_data.isRental)
-        
-        # Create DataFrames
+
         combined_df = all_property_info
         combined_df_price = all_price_info
-        combined_df_features = all_features_info    
-        # Generate appraisal report - use the manual input rental status
-        input_sq_ft = all_property_info['Living Sq Ft'].iloc[0]
-        appraisal_report = generate_appraisal_report(all_price_info, input_sq_ft, manual_data.isRental)
-        
-        # Styles for PDF report
-        styles = getSampleStyleSheet()
-        # Generate PDF report in temporary directory
-        temp_pdf_path = os.path.join(temp_dir, "property_comparison.pdf")
-        doc = SimpleDocTemplate(
-            temp_pdf_path,
-            pagesize=landscape(letter),
-            topMargin=36,
-            bottomMargin=36,
-            leftMargin=36,
-            rightMargin=36,
-        )
+        combined_df_features = all_features_info
 
-        property_data = [list(combined_df.columns)]
-        for index, row in combined_df.iterrows():
-            property_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
-        
-        price_data = [list(combined_df_price.columns)]
-        for index, row in combined_df_price.iterrows():
-            price_data.append([str(cell) if pd.notna(cell) else '' for cell in row])
-        
-        property_table = _comparison_table(doc, property_data[0], property_data[1:])
-        price_table = _comparison_table(doc, price_data[0], price_data[1:])
-        # Define styles
-        title_style = ParagraphStyle(
-            name='Title',
-            parent=styles['Title'],
-            fontSize=24,
-            spaceAfter=30,
-            alignment=1
+        temp_pdf_path = os.path.join(temp_dir, "property_comparison.pdf")
+        appraisal_report = write_designed_cma(
+            temp_pdf_path,
+            combined_df,
+            combined_df_price,
+            combined_df_features,
+            is_rental,
         )
-        
-        heading_style = ParagraphStyle(
-            name='Heading1',
-            parent=styles['Heading1'],
-            fontSize=18,
-            spaceAfter=12,
-            spaceBefore=12
-        )
-        
-        # Build PDF story
-        story = [
-            Paragraph("Property Comparison Analysis", title_style),
-            Spacer(1, 20),
-            Paragraph("Property Features Comparison", heading_style),
-            Paragraph("The highlighted row is the subject property.", styles['Italic']),
-            Spacer(1, 8),
-            property_table,
-            Spacer(1, 30),
-            Paragraph("Price & Market Analysis", heading_style),
-            price_table,
-            PageBreak(),
-            Paragraph("List Price vs Sold Price", heading_style),
-        ]
-        
-        # Add graphs
-        try:
-            price_chart_path = os.path.join(temp_dir, 'list_price_vs_sold_price.png')
-            sqft_chart_path = os.path.join(temp_dir, 'list_price_sqft_vs_sold_price_sqft.png')
-            
-            if os.path.exists(price_chart_path):
-                price_chart = Image(price_chart_path, width=doc.width, height=4.9*inch)
-                story.append(price_chart)
-                story.append(Spacer(1, 10))
-            
-            if os.path.exists(sqft_chart_path):
-                story.append(PageBreak())
-                story.append(Paragraph("List $/Sq Ft vs Sold $/Sq Ft", heading_style))
-                sqft_chart = Image(sqft_chart_path, width=doc.width, height=4.9*inch)
-                story.append(sqft_chart)
-        except Exception as e:
-            print(f"Error adding graphs to PDF: {e}")
-        
-        # Add appraisal report
-        story.append(PageBreak())
-        story.append(Paragraph("Appraisal Report", heading_style))
-        story.append(Paragraph("From a comparative market analysis viewpoint:", styles['Heading2']))
-        story.append(Spacer(1, 10))
-        
-        bullet_style = ParagraphStyle(
-            name='Bullet',
-            parent=styles['BodyText'],
-            fontName='Times-Roman',
-            fontSize=12,
-            leading=16,
-            spaceAfter=0,
-        )
-        for item in appraisal_report or []:
-            story.append(Paragraph(f"• {_xml_text(item)}", bullet_style))
-            story.append(Spacer(1, 6))
-        
-        # Build the PDF
-        doc.build(story)
         
         # Generate unique report ID
         report_id = f"report_{uuid.uuid4().hex[:8]}"

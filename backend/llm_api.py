@@ -1,5 +1,6 @@
 import openai
 import os
+import re
 import dotenv
 import pandas as pd
 from google import genai
@@ -105,24 +106,68 @@ def get_chatgpt_response(property_info, price_info, feature_info):
 
 
 
+NARRATIVE_MARKERS = [
+    "---PRICE---",
+    "---EXECUTIVE---",
+    "---COMPARABLES---",
+    "---CONTEXT---",
+    "---MARKET---",
+    "---VALUATION---",
+    "---UP---",
+    "---DOWN---",
+    "---LIMITS---",
+]
+
+
 def build_gemini_appraisal_prompt(property_info, price_info, features_info):
     subject = property_info["Address"].iloc[0]
-    prompt = f"""You are a real estate analyst writing two short sections for a comparative market report.
+    prompt = f"""You are a real estate analyst pricing a subject property from its comparable sales.
 
-The subject property is the FIRST property listed below: {subject}.
+The subject property is the FIRST property: {subject}.
 Every later property is a comparable.
 
-Write exactly two sections, separated by a line that contains only {SECTION_DELIMITER}.
-Do not use that marker anywhere else. Do not add any text before the introduction or after the appraisal.
+Decide one indicated market value for the subject. Use only comparables that have a sold price. Start from sold price per living square foot, give more weight to homes closest in living area and layout, and then adjust for meaningful feature differences such as beds, baths, pool, age, garage, and the remarks. Do not copy the asking price. Do not average every sale equally when some homes are much larger or smaller.
 
-Section 1, introduction:
-One brief paragraph. Introduce the subject property and the similarities among the comparables that make them a fair comparison. Do not estimate a price in this section.
+The report will show your price as the indicated market value and will draw a range of exactly $50,000 below it through $50,000 above it. Every later section must use this same price.
 
-Section 2, appraisal:
-Focus on the subject property's price. Use only comparables that have a sold price. Base the estimate mainly on sold price per square foot, then adjust for living area and meaningful feature differences.
-Give one target price and a range of exactly $50,000 below that target through $50,000 above it.
-Justify the target with the comparable sold prices, price per square foot, and the feature differences that moved the number up or down.
-If a comparable has no sold price, you may mention it as context, but do not use it in the dollar estimate.
+Write plain sentences. Do not use markdown, bullets, or asterisks.
+Separate the sections with these markers on their own lines, in this order, and do not use the markers anywhere else:
+---PRICE---
+---EXECUTIVE---
+---COMPARABLES---
+---CONTEXT---
+---MARKET---
+---VALUATION---
+---UP---
+---DOWN---
+---LIMITS---
+
+---PRICE---
+One integer in dollars, with no dollar sign and no commas. This is the indicated market value.
+
+---EXECUTIVE---
+One short paragraph on what the sold evidence suggests about the subject asking price compared with your indicated value.
+
+---COMPARABLES---
+One short paragraph on the similarities that make these homes a fair comparison.
+
+---CONTEXT---
+One short paragraph on the comparables that are less similar because they are larger or have a different layout. If every comparable is close in size, say so.
+
+---MARKET---
+One short paragraph on sale-to-list price and days on market. Distinguish the active subject from closed sales.
+
+---VALUATION---
+One paragraph explaining how you arrived at the indicated value from the sold comparables. Name the homes that mattered most, the price per square foot you relied on, and the feature adjustments that moved the price up or down.
+
+---UP---
+One feature per line that could support a higher price for the subject. Two to four lines.
+
+---DOWN---
+One feature per line that could support a lower price for the subject. Two to four lines.
+
+---LIMITS---
+One short paragraph stating this is a pricing discussion from the uploaded MLS reports, not a formal appraisal.
 
 Property data:
 """
@@ -140,19 +185,55 @@ Property data:
         prompt += "\n"
     return prompt
 
+
+def _parse_indicated_price(text):
+    for match in re.finditer(r"([0-9][0-9,]*)", text or ""):
+        value = int(match.group(1).replace(",", ""))
+        if value >= 10000:
+            return value
+    return None
+
+
+def _parse_cma_narrative(reply):
+    pieces = [reply or ""]
+    for marker in NARRATIVE_MARKERS:
+        if marker not in pieces[-1]:
+            pieces.append("")
+            continue
+        head, tail = pieces[-1].split(marker, 1)
+        pieces[-1] = head.strip()
+        pieces.append(tail.strip())
+    while len(pieces) < 10:
+        pieces.append("")
+    upward = [line.strip(" -•\t") for line in pieces[7].splitlines() if line.strip()]
+    downward = [line.strip(" -•\t") for line in pieces[8].splitlines() if line.strip()]
+    price = _parse_indicated_price(pieces[1]) or _parse_indicated_price(pieces[0])
+    return {
+        "price": price,
+        "executive": pieces[2],
+        "comparables": pieces[3],
+        "context": pieces[4],
+        "market": pieces[5],
+        "valuation": pieces[6],
+        "upward": upward,
+        "downward": downward,
+        "limits": pieces[9],
+    }
+
+
 def generate_gemini_appraisal(property_info, price_info, features_info):
+    empty = _parse_cma_narrative("")
     try:
         client = genai.Client(api_key=os.getenv("gemini_api_key"))
-        input = build_gemini_appraisal_prompt(property_info, price_info, features_info)
+        prompt = build_gemini_appraisal_prompt(
+            property_info, price_info, features_info
+        )
         interaction = client.interactions.create(
             model="gemini-4-hydrogen",
-            input=input,
+            input=prompt,
         )
         reply = (interaction.output_text or "").strip()
-        if SECTION_DELIMITER not in reply:
-            return "", reply
-        introduction, appraisal = reply.split(SECTION_DELIMITER, 1)
-        return introduction.strip(), appraisal.strip()
+        return _parse_cma_narrative(reply)
     except Exception as e:
         print("Error: ", e)
-        return "", ""
+        return empty
